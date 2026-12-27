@@ -107,7 +107,7 @@ function harness(start: Config = config) {
   const open = () => createBell({ config: settings, zulip, store, fetch, sleep, now });
   let bell = open();
   return {
-    hooks, reactions, sleeps, callbacks, rings: (userId: number) => bell.rings(userId), locations: (userId: number) => bell.locations(userId),
+    hooks, reactions, sleeps, callbacks, stored: () => JSON.stringify([...state]), rings: (userId: number) => bell.rings(userId), locations: (userId: number) => bell.locations(userId),
     /** A listener that ends on the first quiet poll, with room for a few retries before it. */
     run: () => listen({ zulip, sleep, now, bell: { cursor: async () => bell.cursor(), heard: (m, q) => bell.heard(m, q) } }, clock + POLL_MS),
     subscribe: (agent: number, url: string, more: object = {}) =>
@@ -434,6 +434,17 @@ test("after a new secret both secrets sign for a while, then only the new one", 
   const [rotating, rotated] = h.callbacks as [(typeof h.callbacks)[0], (typeof h.callbacks)[0]];
   expect([signedWith(SECRET, rotating.headers, rotating.body), signedWith(NEW_SECRET, rotating.headers, rotating.body)]).toEqual([true, true]);
   expect([signedWith(SECRET, rotated.headers, rotated.body), signedWith(NEW_SECRET, rotated.headers, rotated.body)]).toEqual([false, true]);
+});
+
+test("a renewal after the rotation drops the old secret from storage", async () => {
+  const h = await connected(withEvents);
+  const renew = () => h.subscribe(DOT, DOT_CALLBACK, { delivery: { mode: "webhook", url: DOT_CALLBACK, secret: NEW_SECRET } });
+  await h.subscribe(DOT, DOT_CALLBACK);
+  await renew();
+  expect(h.stored()).toContain(SECRET);
+  h.advance(3_600_000);
+  await renew();
+  expect([h.stored().includes(SECRET), h.stored().includes(NEW_SECRET)]).toEqual([false, true]);
 });
 
 test("an unsubscribed callback gets nothing more", async () => {

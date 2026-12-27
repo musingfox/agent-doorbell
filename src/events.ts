@@ -60,6 +60,7 @@ const VERIFIED_MS = 86_400_000;
 const ROTATION_MS = 3_600_000;
 const TIMEOUT_MS = 10_000;
 
+const timedOut = (error: unknown) => error instanceof Error && error.name === "TimeoutError";
 const refuse = (code: number, message: string, data?: Record<string, unknown>): Answer => ({ error: { code, message, data } });
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -101,7 +102,7 @@ async function sign(secrets: string[], webhookId: string, timestamp: number, bod
  * Nothing here logs or answers with a secret, a callback URL or what a callback said.
  */
 export function createEvents({ config, store, fetch, now }: EventsDeps) {
-  const hosts = config.mcp?.callbackHosts ?? DEFAULT_CALLBACK_HOSTS;
+  const hosts = (config.mcp?.callbackHosts ?? DEFAULT_CALLBACK_HOSTS).map((host) => host.toLowerCase());
   const owner = config.mcp && fingerprint(config.mcp.ownerPassphrase);
 
   /** `loopback` says whether the server itself runs there, as `cf dev` does. */
@@ -151,7 +152,7 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
     try {
       return await fetch(s.url, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
     } catch (error) {
-      throw new Error(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "connection_refused");
+      throw new Error(timedOut(error) ? "timeout" : "connection_refused");
     }
   }
 
@@ -166,7 +167,12 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
     }
     if (res.status >= 500) return "http_5xx";
     if (res.status >= 400) return "http_4xx";
-    const echoed = res.ok ? await res.json().then((b: any) => b?.challenge, () => undefined) : undefined;
+    let echoed: unknown;
+    try {
+      if (res.ok) echoed = ((await res.json()) as any)?.challenge;
+    } catch (error) {
+      if (timedOut(error)) return "timeout";
+    }
     return typeof echoed === "string" && (await sameText(echoed, challenge)) ? undefined : "challenge_failed";
   }
 
@@ -215,7 +221,8 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
       const existing = subs.find((s) => s.id === id);
       // `ttlMs: null` asks for no end, but every grant here ends.
       const expires = now() + Math.min(ttlMs ?? MAX_TTL_MS, MAX_TTL_MS);
-      const previous = existing && existing.secret !== secret ? { secret: existing.secret, until: now() + ROTATION_MS } : existing?.previous;
+      const rotating = existing?.previous && existing.previous.until > now() ? existing.previous : undefined;
+      const previous = existing && existing.secret !== secret ? { secret: existing.secret, until: now() + ROTATION_MS } : rotating;
       store.put("subscriptions", [...subs.filter((s) => s.id !== id), { id, agent, owner: current, url: href, secret, previous, expires, verifiedUntil }]);
       return { result: { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false } };
     },

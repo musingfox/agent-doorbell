@@ -583,6 +583,7 @@ test("a callback that fails the challenge is refused with -32015 and a category,
     [() => new Response("made-up refusal", { status: 404 }), "http_4xx"],
     [() => new Response("made-up refusal", { status: 500 }), "http_5xx"],
     [() => { throw new DOMException("made-up refusal", "TimeoutError"); }, "timeout"],
+    [() => new Response(new ReadableStream({ pull: (body) => body.error(new DOMException("made-up refusal", "TimeoutError")) })), "timeout"],
     [() => { throw new TypeError("made-up refusal"); }, "connection_refused"],
   ];
   for (const [answer, reason] of failures) {
@@ -609,6 +610,12 @@ test("a callback must be https on an allowed host, and a loopback one is refused
     expect(JSON.stringify(body)).not.toContain(url);
   }
   expect(h.challenges).toEqual([]);
+});
+
+test("callbackHosts may be written in capitals", async () => {
+  const h = harness({ ...config, mcp: { ownerPassphrase: PASSPHRASE, callbackHosts: ["Callback.Test"] } });
+  const { access_token } = await authorize(h, DOT);
+  expect((await subscribe(h, access_token)).body.result.id).toStartWith("sub_");
 });
 
 test("without callbackHosts, only connectors.api.openai.com is allowed", async () => {
