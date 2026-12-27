@@ -2,7 +2,7 @@ export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 export type Zulip = ReturnType<typeof createZulip>;
 
 export class ZulipError extends Error {
-  constructor(readonly status: number, readonly code: string, request: string) {
+  constructor(readonly status: number, code: string, request: string) {
     super(`Zulip ${request} failed: ${status} ${code}`);
   }
 }

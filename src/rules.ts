@@ -21,9 +21,9 @@ export interface Config {
   botEmail: string;
   humans: number[];
   agents: Agent[];
-  /** Agent messages in one topic without a human one. */
+  /** Agent messages in one topic without a human one. Only the last 101 messages are counted, so a higher limit is never reached. */
   maxAgentTurns: number;
-  /** Per agent and across topics, because agents can escape `maxAgentTurns` by opening new ones. */
+  /** Per agent and clock hour, across topics, because agents can escape `maxAgentTurns` by opening new ones. */
   maxWakesPerHour: number;
 }
 

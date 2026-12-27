@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "deploy": "cf deploy",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
