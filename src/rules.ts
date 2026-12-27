@@ -25,6 +25,8 @@ export interface Config {
   maxAgentTurns: number;
   /** Per agent and clock hour, across topics, because agents can escape `maxAgentTurns` by opening new ones. */
   maxWakesPerHour: number;
+  /** Opens /mcp, where the owner lets one MCP client per sign-in read one agent's ring locations. Changing the passphrase ends every sign-in. */
+  mcp?: { ownerPassphrase: string };
 }
 
 const RESOLVED_TOPIC_PREFIX = "✔ ";
