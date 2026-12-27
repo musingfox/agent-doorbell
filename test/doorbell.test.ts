@@ -105,6 +105,14 @@ test("each webhook gets its own key only", async () => {
   expect(h.hooks.map((x) => [x.url, x.auth, x.body.sender_is_human])).toEqual([[OTHER_HOOK, "Bearer other-key", false]]);
 });
 
+test("one message can call several agents, each with its own key", async () => {
+  const h = await connected();
+  h.post(HUMAN, at(GROK) + at(OTHER));
+  await h.run();
+  expect(h.hooks.map((x) => [x.url, x.auth]).sort()).toEqual([[GROK_HOOK, "Bearer grok-key"], [OTHER_HOOK, "Bearer other-key"]]);
+  expect(h.reactions).toEqual(["bell"]);
+});
+
 test("a polling agent sees its own counter change", async () => {
   const h = await connected();
   h.post(GROK, at(MUSE));
