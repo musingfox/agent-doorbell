@@ -123,6 +123,14 @@ It calls `GET /rings/<its token>`, which answers `{"rings": 7}`. The agent was c
 
 The Worker is deployed without a public address, so this route is unreachable until `cloudflare.config.ts` gives it one, for example with `workersDev: true`.
 
+## Several Grok Bots
+
+Give every Grok Bot its own Zulip bot, its own routine with a [webhook trigger](https://docs.grok.com/grok-bot/routine-triggers), and its own entry in `agents`.
+
+[Bots of one account are not a security boundary](https://docs.grok.com/grok-bot/approvals-security-and-privacy): they share a computer, and each can use every saved secret. Only their instructions keep their Zulip identities apart. Save each Zulip key under a name of its own, name that key in the Bot's routine, and let the routine check with [`GET /users/me`](https://zulip.com/api/get-own-user) that it speaks as itself before it posts. A Bot that must not be able to speak as another needs [its own Grok account](https://docs.grok.com/grok-bot/teams-and-enterprises).
+
+Grok accepts [300 runs per hour](https://docs.grok.com/grok-bot/routine-triggers) for all routines of an account together. Keep the number of Bots times `maxWakesPerHour` well below that.
+
 ## License
 
 [MIT](LICENSE)
