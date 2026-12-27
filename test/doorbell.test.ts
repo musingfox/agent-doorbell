@@ -1,12 +1,17 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { createBell } from "../src/bell";
 import { listen } from "../src/listener";
 import { mentionedUserIds, type Config, type Message } from "../src/rules";
 import { createZulip } from "../src/zulip";
 
-const HUMAN = 1, GROK = 2, MUSE = 3, OTHER = 4, STRANGER = 9;
+const HUMAN = 1, GROK = 2, MUSE = 3, OTHER = 4, DOT = 5, SPARK = 6, STRANGER = 9;
 const GROK_HOOK = "https://grok.test/hook", OTHER_HOOK = "https://other.test/hook";
+const DOT_CALLBACK = "https://callback.test/dot", SPARK_CALLBACK = "https://callback.test/spark";
+const SECRET = `whsec_${Buffer.alloc(32, 1).toString("base64")}`, NEW_SECRET = `whsec_${Buffer.alloc(32, 2).toString("base64")}`;
+const PASSPHRASE = "made-up passphrase";
 const POLL_MS = 50_000;
+const DAY_MS = 86_400_000;
 const config: Config = {
   site: "https://zulip.test", botEmail: "bell@zulip.test", humans: [HUMAN], maxAgentTurns: 6, maxWakesPerHour: 20,
   agents: [
@@ -15,21 +20,57 @@ const config: Config = {
     { name: "Other", userId: OTHER, wake: { kind: "webhook", url: OTHER_HOOK, key: "other-key" } },
   ],
 };
+const withEvents: Config = {
+  ...config,
+  agents: [...config.agents, { name: "Dot", userId: DOT, wake: { kind: "mcp" } }, { name: "Spark", userId: SPARK, wake: { kind: "mcp" } }],
+  mcp: { ownerPassphrase: PASSPHRASE, callbackHosts: ["callback.test"] },
+};
 const at = (id: number, silent = false) => `<span class="user-mention${silent ? " silent" : ""}" data-user-id="${id}">@x</span>`;
 
-function harness(settings: Config = config) {
+const logs: string[] = [];
+for (const level of ["log", "error"] as const) {
+  spyOn(console, level).mockImplementation((...args: unknown[]) => void logs.push(args.map(String).join(" ")));
+}
+
+/** Checks a Standard Webhooks signature with Node's own HMAC, not the code under test. */
+function signedWith(secret: string, headers: Headers, body: string): boolean {
+  const key = Buffer.from(secret.slice("whsec_".length), "base64");
+  const expected = createHmac("sha256", key).update(`${headers.get("webhook-id")}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
+  return headers.get("webhook-signature")!.split(" ").includes(`v1,${expected}`);
+}
+
+function harness(start: Config = config) {
+  let settings = start;
   const state = new Map<string, any>();
   const store = { get: <T>(k: string) => state.get(k) as T | undefined, put: (k: string, v: unknown) => void state.set(k, v) };
   const history: Message[] = [];
   const hooks: { url: string; auth: string; body: any }[] = [], reactions: string[] = [], sleeps: number[] = [];
+  /** Every POST to an MCP event callback, with what `list_rings` showed for that agent at that moment. */
+  const callbacks: { url: string; headers: Headers; body: string; listed: number[] }[] = [];
+  let callbackAnswers: (number | "timeout")[] = [], redirectsFollowed = 0, duringSleep: (() => unknown) | undefined;
   let clock = 0, queue = 1, eventId = 0, pruned = -1, events: any[] = [], hookFailures = 0, badTopic = "", zulipDown = 0;
   const fail = (status: number, code: string) => Response.json({ result: "error", code }, { status });
-  const fetch = async (url: string, init: RequestInit) => {
+  const fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const u = new URL(url), ok = (body: object) => Response.json({ result: "success", ...body });
     if (url === GROK_HOOK || url === OTHER_HOOK) {
       if (hookFailures-- > 0) return new Response("busy", { status: 409 });
       hooks.push({ url, auth: (init.headers as any).authorization, body: JSON.parse(init.body as string) });
       return new Response("{}");
+    }
+    if (u.hostname === "elsewhere.test") {
+      redirectsFollowed++;
+      return new Response("{}");
+    }
+    if (u.hostname === "callback.test") {
+      const headers = new Headers(init.headers), body = init.body as string, sent = JSON.parse(body);
+      if (sent.type === "verification") return Response.json({ challenge: sent.challenge });
+      const agent = withEvents.agents.find((a) => url.endsWith(a.name.toLowerCase()))!.userId;
+      callbacks.push({ url, headers, body, listed: bell.locations(agent).map((l) => l.message_id) });
+      const answer = callbackAnswers.shift() ?? 200;
+      if (answer === "timeout") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      if (answer !== 302) return new Response("made-up callback answer", { status: answer });
+      // What fetch does with a redirect unless it is told not to follow it.
+      return init.redirect === "manual" ? new Response(null, { status: 302, headers: { location: "https://elsewhere.test/" } }) : fetch("https://elsewhere.test/", init);
     }
     if (zulipDown-- > 0) return fail(502, "");
     if (u.pathname.endsWith("/register")) return ok({ queue_id: `q${queue}`, last_event_id: eventId });
@@ -55,13 +96,30 @@ function harness(settings: Config = config) {
     return ok({ messages: history.filter((m) => (!topic || m.subject === topic) && (newer ? m.id > Number(anchor) : m.id <= Number(anchor))) });
   };
   const zulip = createZulip({ site: settings.site, email: settings.botEmail, key: "zk", fetch });
-  const sleep = async (ms: number) => { sleeps.push(ms); clock += ms; };
+  const sleep = async (ms: number) => {
+    sleeps.push(ms);
+    clock += ms;
+    const action = duringSleep;
+    duringSleep = undefined;
+    await action?.();
+  };
   const now = () => clock;
-  const bell = createBell({ config: settings, zulip, store, fetch, sleep, now });
+  const open = () => createBell({ config: settings, zulip, store, fetch, sleep, now });
+  let bell = open();
   return {
-    hooks, reactions, sleeps, rings: bell.rings, locations: bell.locations,
+    hooks, reactions, sleeps, callbacks, rings: (userId: number) => bell.rings(userId), locations: (userId: number) => bell.locations(userId),
     /** A listener that ends on the first quiet poll, with room for a few retries before it. */
-    run: () => listen({ zulip, sleep, now, bell: { cursor: async () => bell.cursor(), heard: bell.heard } }, clock + POLL_MS),
+    run: () => listen({ zulip, sleep, now, bell: { cursor: async () => bell.cursor(), heard: (m, q) => bell.heard(m, q) } }, clock + POLL_MS),
+    subscribe: (agent: number, url: string, more: object = {}) =>
+      bell.subscribe(agent, { name: "mention.created", delivery: { mode: "webhook", url, secret: SECRET }, ...more }, false),
+    unsubscribe: (agent: number, url: string) => bell.unsubscribe(agent, { name: "mention.created", delivery: { url } }),
+    /** A deploy with another config: the stored state stays. */
+    redeploy: (next: Config) => { settings = next; bell = open(); },
+    answerCallbacks: (...answers: (number | "timeout")[]) => (callbackAnswers = answers),
+    redirectsFollowed: () => redirectsFollowed,
+    /** Runs `action` while the next sleep lasts, as another request would. */
+    duringNextSleep: (action: () => unknown) => (duringSleep = action),
+    crashOnNextSleep: () => (duringSleep = () => { throw new Error("made-up crash"); }),
     advance: (ms: number) => (clock += ms),
     failHook: (times: number) => (hookFailures = times),
     failZulip: (times: number) => (zulipDown = times),
@@ -69,7 +127,8 @@ function harness(settings: Config = config) {
     dropQueue: () => { queue++; events = []; pruned = -1; },
     ackElsewhere: () => { pruned = ++eventId; events = []; },
     post(sender_id: number, content: string, over: Partial<Message> = {}) {
-      const m: Message = { id: 100 + history.length, type: "stream", sender_id, content, subject: "t", stream_id: 5, display_recipient: "team", ...over };
+      const id = 100 + history.length;
+      const m: Message = { id, type: "stream", sender_id, content, subject: "t", stream_id: 5, display_recipient: "team", timestamp: 1_800_000_000 + id, ...over };
       history.push(m);
       events.push({ id: ++eventId, type: "message", message: m });
       return m;
@@ -218,4 +277,224 @@ test("without mcp configured, no location is kept", async () => {
   h.post(HUMAN, at(GROK) + at(MUSE));
   await h.run();
   expect([h.locations(GROK), h.locations(MUSE)]).toEqual([[], []]);
+});
+
+test("a mention of an mcp agent sends one signed event to its callback, after keeping its location", async () => {
+  const h = await connected(withEvents);
+  const { result } = (await h.subscribe(DOT, DOT_CALLBACK)) as any;
+  const m = h.post(HUMAN, at(DOT) + "secret plan", { display_recipient: "marketing" });
+  await h.run();
+  expect(h.callbacks.length).toBe(1);
+  const [{ url, headers, body, listed }] = h.callbacks as [(typeof h.callbacks)[0]];
+  const location = { channel: "marketing", topic: "t", message_id: m.id, sender_id: HUMAN, sender_is_human: true };
+  expect(url).toBe(DOT_CALLBACK);
+  expect(JSON.parse(body)).toEqual({ eventId: `mention_${m.id}_${DOT}`, name: "mention.created", timestamp: new Date(m.timestamp * 1000).toISOString(), data: location, cursor: null });
+  expect([headers.get("content-type"), headers.get("webhook-id"), headers.get("x-mcp-subscription-id")]).toEqual(["application/json", `mention_${m.id}_${DOT}`, result.id]);
+  expect(signedWith(SECRET, headers, body)).toBe(true);
+  expect(listed).toEqual([m.id]);
+  expect(h.locations(DOT)).toEqual([location]);
+  expect(h.reactions).toEqual(["bell"]);
+  expect(body).not.toContain("secret plan");
+});
+
+test("a mention of another agent is not sent to this subscription", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  await h.subscribe(SPARK, SPARK_CALLBACK);
+  h.post(HUMAN, at(SPARK));
+  h.post(HUMAN, at(GROK) + at(MUSE));
+  await h.run();
+  expect(h.callbacks.map((c) => [c.url, JSON.parse(c.body).data.message_id])).toEqual([[SPARK_CALLBACK, 101]]);
+  expect(h.locations(DOT)).toEqual([]);
+});
+
+test("without a subscription, or without mcp configured, an mcp agent's mention is flagged and logged", async () => {
+  const h = await connected(withEvents);
+  const m = h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks, h.reactions, h.locations(DOT).map((l) => l.message_id)]).toEqual([[], ["warning"], [m.id]]);
+  expect(logs.at(-1)).toBe(`ringing Dot for ${m.id}: no subscription`);
+
+  const { mcp, ...unconfigured } = withEvents;
+  const bare = await connected(unconfigured);
+  const n = bare.post(HUMAN, at(DOT));
+  await bare.run();
+  expect([bare.callbacks, bare.reactions]).toEqual([[], ["warning"]]);
+  expect(logs.at(-1)).toBe(`ringing Dot for ${n.id}: mcp is not configured`);
+});
+
+test("a failing callback is retried with the same event ID and fresh signatures, then flagged; the location stays", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.answerCallbacks(500, "timeout", 200);
+  const m = h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks.length, h.sleeps.slice(0, 2), h.reactions]).toEqual([3, [5000, 10000], ["bell"]]);
+  expect(new Set(h.callbacks.map((c) => c.headers.get("webhook-id")))).toEqual(new Set([`mention_${m.id}_${DOT}`]));
+  expect(new Set(h.callbacks.map((c) => c.headers.get("webhook-timestamp"))).size).toBe(3);
+  expect(h.callbacks.every((c) => signedWith(SECRET, c.headers, c.body))).toBe(true);
+
+  h.answerCallbacks(500, 503, 502);
+  const n = h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks.length, h.reactions]).toEqual([6, ["bell", "warning"]]);
+  expect(h.locations(DOT).map((l) => l.message_id)).toEqual([n.id, m.id]);
+});
+
+for (const status of [410, 413]) {
+  test(`a callback that answers ${status} is not retried`, async () => {
+    const h = await connected(withEvents);
+    await h.subscribe(DOT, DOT_CALLBACK);
+    h.answerCallbacks(status);
+    h.post(HUMAN, at(DOT));
+    await h.run();
+    expect([h.callbacks.length, h.reactions]).toEqual([1, ["warning"]]);
+  });
+}
+
+test("a callback that redirects has failed, and the redirect is not followed", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.answerCallbacks(302, 302, 302);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks.length, h.redirectsFollowed(), h.reactions]).toEqual([3, 0, ["warning"]]);
+});
+
+test("each subscription of the agent gets the event, and one that takes it is enough for the bell", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  await h.subscribe(DOT, `${DOT_CALLBACK}?second=dot`);
+  h.answerCallbacks(410);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  expect(h.callbacks.length).toBe(2);
+  expect(h.reactions).toEqual(["bell"]);
+});
+
+test("ringing again after a crash sends the same event ID and lists the location once", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.answerCallbacks(500);
+  h.crashOnNextSleep();
+  const m = h.post(HUMAN, at(DOT));
+  await h.run();
+  expect(h.callbacks.map((c) => c.headers.get("webhook-id"))).toEqual([`mention_${m.id}_${DOT}`, `mention_${m.id}_${DOT}`]);
+  expect(h.locations(DOT).map((l) => l.message_id)).toEqual([m.id]);
+  expect(h.reactions).toEqual(["bell"]);
+});
+
+test("both loop limits apply to mcp agents, and a stopped ring keeps no location", async () => {
+  const h = await connected({ ...withEvents, maxWakesPerHour: 1 });
+  await h.subscribe(DOT, DOT_CALLBACK);
+  const m = h.post(HUMAN, at(DOT));
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks.length, h.reactions, h.locations(DOT).map((l) => l.message_id)]).toEqual([1, ["bell", "octagonal_sign"], [m.id]]);
+});
+
+test("an expired subscription gets nothing", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK, { ttlMs: 60_000 });
+  h.advance(60_000);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks, h.reactions]).toEqual([[], ["warning"]]);
+});
+
+test("a new passphrase, a removed agent, another wake kind or a removed callback host stop delivery at once", async () => {
+  const changes: Config[] = [
+    { ...withEvents, mcp: { ...withEvents.mcp!, ownerPassphrase: "another made-up passphrase" } },
+    { ...withEvents, agents: withEvents.agents.filter((a) => a.userId !== DOT) },
+    { ...withEvents, agents: withEvents.agents.map((a) => (a.userId === DOT ? { ...a, wake: { kind: "poll", token: "made-up-dot-token" } } : a)) },
+    { ...withEvents, mcp: { ...withEvents.mcp!, callbackHosts: ["other-callback.test"] } },
+  ];
+  for (const change of changes) {
+    const h = await connected(withEvents);
+    await h.subscribe(DOT, DOT_CALLBACK);
+    h.redeploy(change);
+    h.post(HUMAN, at(DOT));
+    await h.run();
+    h.redeploy(withEvents);
+    h.post(HUMAN, at(DOT));
+    await h.run();
+    expect(h.callbacks).toEqual([]);
+  }
+});
+
+test("after a new secret both secrets sign for a while, then only the new one", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  await h.subscribe(DOT, DOT_CALLBACK, { delivery: { mode: "webhook", url: DOT_CALLBACK, secret: NEW_SECRET } });
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  h.advance(3_600_000);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  const [rotating, rotated] = h.callbacks as [(typeof h.callbacks)[0], (typeof h.callbacks)[0]];
+  expect([signedWith(SECRET, rotating.headers, rotating.body), signedWith(NEW_SECRET, rotating.headers, rotating.body)]).toEqual([true, true]);
+  expect([signedWith(SECRET, rotated.headers, rotated.body), signedWith(NEW_SECRET, rotated.headers, rotated.body)]).toEqual([false, true]);
+});
+
+test("an unsubscribed callback gets nothing more", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  await h.unsubscribe(DOT, DOT_CALLBACK);
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  expect([h.callbacks.length, h.reactions]).toEqual([1, ["bell", "warning"]]);
+});
+
+test("secrets and callback addresses never reach the log", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.answerCallbacks(500, "timeout", 302, 200);
+  h.post(HUMAN, at(DOT));
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  for (const secret of [SECRET, SECRET.slice(6), "callback.test", "made-up callback answer"]) expect(logs.join("\n")).not.toContain(secret);
+});
+
+test("each retry uses the subscription as it is stored then, and stops when it has ended", async () => {
+  const THIRD_SECRET = `whsec_${Buffer.alloc(32, 3).toString("base64")}`;
+  const changes: [string, (h: Awaited<ReturnType<typeof connected>>) => unknown, number][] = [
+    ["unsubscribed", (h) => h.unsubscribe(DOT, DOT_CALLBACK), 1],
+    ["expired", (h) => h.advance(DAY_MS), 1],
+    ["renewed with a new secret", (h) => h.subscribe(DOT, DOT_CALLBACK, { delivery: { mode: "webhook", url: DOT_CALLBACK, secret: THIRD_SECRET } }), 3],
+  ];
+  for (const [change, during, attempts] of changes) {
+    const h = await connected(withEvents);
+    await h.subscribe(DOT, DOT_CALLBACK);
+    h.answerCallbacks(500, 500, 500);
+    h.duringNextSleep(() => during(h));
+    h.post(HUMAN, at(DOT));
+    await h.run();
+    expect([change, h.callbacks.length, h.reactions]).toEqual([change, attempts, ["warning"]]);
+    if (attempts === 3) expect(signedWith(THIRD_SECRET, h.callbacks[1]!.headers, h.callbacks[1]!.body)).toBe(true);
+  }
+});
+
+test("concurrent renewals with new secrets keep both of them signing", async () => {
+  const THIRD_SECRET = `whsec_${Buffer.alloc(32, 3).toString("base64")}`;
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.advance(DAY_MS - 3_600_000);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  // Still subscribed, but the challenge it passed is older than a day, so both renewals send one.
+  h.advance(2 * 3_600_000);
+  await Promise.all([NEW_SECRET, THIRD_SECRET].map((secret) => h.subscribe(DOT, DOT_CALLBACK, { delivery: { mode: "webhook", url: DOT_CALLBACK, secret } })));
+  h.post(HUMAN, at(DOT));
+  await h.run();
+  const [event] = h.callbacks as [(typeof h.callbacks)[0]];
+  expect([signedWith(NEW_SECRET, event.headers, event.body), signedWith(THIRD_SECRET, event.headers, event.body)]).toEqual([true, true]);
+});
+
+test("maxAgentTurns stops an mcp agent too, and keeps no location", async () => {
+  const h = await connected({ ...withEvents, maxAgentTurns: 1 });
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.post(GROK, at(DOT));
+  await h.run();
+  expect([h.callbacks, h.reactions, h.locations(DOT)]).toEqual([[], ["octagonal_sign"], []]);
 });

@@ -7,12 +7,15 @@ export interface Message {
   stream_id: number;
   /** The channel's name when `type` is "stream". */
   display_recipient: string | object[];
+  /** Unix seconds. */
+  timestamp: number;
 }
 
 export interface Agent {
   name: string;
   userId: number;
-  wake: { kind: "webhook"; url: string; key: string } | { kind: "poll"; token: string };
+  /** `mcp` sends an event to the callbacks the agent's MCP client subscribed; it needs `Config.mcp`. */
+  wake: { kind: "webhook"; url: string; key: string } | { kind: "poll"; token: string } | { kind: "mcp" };
 }
 
 /** The bot at `botEmail` hears every channel it is subscribed to. Keep it out of `agents`. */
@@ -25,8 +28,12 @@ export interface Config {
   maxAgentTurns: number;
   /** Per agent and clock hour, across topics, because agents can escape `maxAgentTurns` by opening new ones. */
   maxWakesPerHour: number;
-  /** Opens /mcp, where the owner lets one MCP client per sign-in read one agent's ring locations. Changing the passphrase ends every sign-in. */
-  mcp?: { ownerPassphrase: string };
+  /**
+   * Opens /mcp, where the owner lets one MCP client per sign-in read one agent's ring locations, and subscribe to them if the agent's wake is `mcp`.
+   * Changing the passphrase ends every sign-in and subscription. `callbackHosts` are the hosts event callbacks may go to, by default only
+   * `connectors.api.openai.com`; a loopback host in it works only while the doorbell runs on loopback too, as in `cf dev`.
+   */
+  mcp?: { ownerPassphrase: string; callbackHosts?: string[] };
 }
 
 const RESOLVED_TOPIC_PREFIX = "✔ ";

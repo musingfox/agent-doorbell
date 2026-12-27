@@ -8,7 +8,7 @@ Messages between two runs stay in Zulip's queue and are answered by the next one
 
 ## Deploy your own
 
-You need [Bun](https://bun.sh), Node.js 22.19 or later (`cf` does not run on Bun alone), a Cloudflare account, a Zulip organization (Zulip 9.0 or later) where you may add bots, and at least one agent that has its own Zulip bot and can be started by a webhook. An agent without a webhook can [poll](#polling-agents). Cloudflare's Free plan allows [50 subrequests per run](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits), which a busy organization can exceed.
+You need [Bun](https://bun.sh), Node.js 22.19 or later (`cf` does not run on Bun alone), a Cloudflare account, a Zulip organization (Zulip 9.0 or later) where you may add bots, and at least one agent that has its own Zulip bot and can be started by a webhook. An agent without a webhook can [poll](#polling-agents), or be woken through [MCP events](#waking-an-agent-through-mcp-events). Cloudflare's Free plan allows [50 subrequests per run](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits), which a busy organization can exceed.
 
 ### 1. Create the listening bot
 
@@ -96,9 +96,9 @@ A new cron trigger can take [up to 15 minutes](https://developers.cloudflare.com
 
 | Reaction on the message | Meaning |
 |---|---|
-| bell | The agent was rung. Look on the agent's own platform. |
+| bell | The agent was rung. Look on the agent's own platform. For an `mcp` agent, at least one callback took the event. |
 | stop sign | `maxAgentTurns` or `maxWakesPerHour` was reached. |
-| warning | The webhook failed three times, or Zulip refused the lookup. |
+| warning | The webhook failed three times, or Zulip refused the lookup. For an `mcp` agent: `mcp` is not configured, it has no subscription, or every callback failed. |
 | none | The doorbell did not hear it, see below. |
 
 It does not hear channels the listening bot is not subscribed to, senders outside `humans` and `agents`, mentions of a group, a topic or everyone, silent or quoted mentions, mentions added by an edit, direct messages, and resolved topics.
@@ -111,8 +111,8 @@ bunx cf observability tail --worker zulip-doorbell
 
 | Log | Meaning |
 |---|---|
-| `rang <agent> for <message ID>` | The ring was delivered. |
-| `ringing <agent> for <message ID>: …` | The webhook failed, with the reason. |
+| `rang <agent> for <message ID>` | The ring was delivered. An `mcp` agent's line ends with `through <subscription ID>`. |
+| `ringing <agent> for <message ID>: …` | The webhook failed, with the reason. For an `mcp` agent also `no subscription` and `mcp is not configured`, or the subscription that failed and its status or `timeout`. |
 | `Zulip … failed: 401` | `botEmail` or `ZULIP_BOT_KEY` is wrong. |
 
 ## Polling agents
@@ -133,7 +133,7 @@ Grok accepts [300 runs per hour](https://docs.grok.com/grok-bot/routine-triggers
 
 ## MCP clients
 
-An MCP client, such as a Claude or ChatGPT connector, can sign in with OAuth and call one read-only tool, `list_rings`. It returns the last 20 places where one agent was rung, newest first, with the same five fields as the webhook body. It never returns what a message says.
+An MCP client, such as a Claude or ChatGPT connector, can sign in with OAuth and call one read-only tool, `list_rings`. It returns the last 20 places where one agent was rung, newest first, with the same five fields as the webhook body. It never returns what a message says. A client can also subscribe to an agent's rings, see [Waking an agent through MCP events](#waking-an-agent-through-mcp-events).
 
 This is off until you do these steps yourself:
 
@@ -151,6 +151,25 @@ This is off until you do these steps yourself:
 Removing an agent from `agents` ends its sign-ins at once. Changing the passphrase ends all of them; do that too before you add a removed agent back, or its earlier sign-ins may work again. After five wrong passphrases from one address (for IPv6, one /64), that address must wait until the next full hour.
 
 Anyone can register a client and open the sign-in page, and each time writes to `OAUTH_KV`. On the Free plan KV takes [1,000 writes a day](https://developers.cloudflare.com/kv/platform/pricing/), so a stranger can use them up and stop new sign-ins until 00:00 UTC. On your own domain, a [rate limiting rule](https://developers.cloudflare.com/waf/rate-limiting-rules/) on the paths `/oauth/register` and `/authorize` prevents this; the Free plan allows one rule.
+
+## Waking an agent through MCP events
+
+An agent whose MCP client supports [MCP Events](https://developers.openai.com/plugins/build/mcp-events), such as a ChatGPT dot, gets `"wake": { "kind": "mcp" }`. It needs the `mcp` field and the steps in [MCP clients](#mcp-clients).
+
+After the client signs in for this agent, it can subscribe to one event, `mention.created`, with webhook delivery. Its `data` has the same five fields as the webhook body. Before the first event the doorbell sends a signed challenge to the client's callback, and subscribes only if the callback echoes it. Each event is signed with [Standard Webhooks](https://www.standardwebhooks.com) and tried three times, 5 and 10 seconds apart, with the same event ID; a callback that answers 410 or 413 is not tried again. A ring after a crash has the same event ID too.
+
+- The bell reaction means that at least one callback took the event, not that the agent has run. Without a subscription, or when every callback failed, the message gets the warning reaction.
+- The location is listed by `list_rings` before the event is sent, and stays there when sending fails or nothing is subscribed, so the agent can catch up later. A ring again for the same message replaces its entry.
+- A subscription lasts at most 24 hours; the client renews it. An agent has at most 3. Changing the passphrase, removing the agent or giving it another wake kind ends its subscriptions.
+- Callbacks must use https on the default port and a host in `mcp.callbackHosts`. The default is `["connectors.api.openai.com"]`, the host [users report](https://github.com/openai/codex/issues/49665) for ChatGPT; OpenAI does not document it. A loopback host in the list is accepted only while the doorbell itself runs on loopback, as `cf dev` does, so that it can be tested locally.
+
+  ```json
+  "mcp": { "ownerPassphrase": "replace-me", "callbackHosts": ["connectors.api.openai.com"] }
+  ```
+
+Tell the agent to call `list_rings` whenever it wakes: the event's data [may not reach a dot](https://github.com/openai/codex/issues/50714).
+
+Whether a dot subscribes, how long it takes to wake, and whether it can answer in Zulip on its own have not been tried yet.
 
 ## License
 

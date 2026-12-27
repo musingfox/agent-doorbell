@@ -17,6 +17,7 @@ Use `cf`, not `wrangler`. The `wrangler` dependency stays, because `cf build` de
 - `src/listener.ts` waits for Zulip. It runs in the cron handler, never in the Durable Object.
 - `src/zulip.ts` is the only file that knows how Zulip authenticates and wraps its answers.
 - `src/mcp.ts` answers MCP requests. It knows nothing about tokens.
+- `src/events.ts` keeps the MCP event subscriptions and signs what is sent to their callbacks. It runs inside the Durable Object.
 - `src/oauth.ts` signs the owner in and checks tokens, through `@cloudflare/workers-oauth-provider`. The agent a token reads comes only from its grant.
 - `src/index.ts` is the only file that touches the Workers runtime. The others get `fetch`, `sleep`, the clock and storage passed in, which is how the tests run without mocking modules.
 
@@ -24,11 +25,11 @@ Use `cf`, not `wrangler`. The `wrangler` dependency stays, because `cf build` de
 
 Existing deployments and agents outside this repository depend on these. Ask the owner before changing one.
 
-- **Names.** The Worker name, the `Doorbell` class, the object name `main`, the secret names, the `OAUTH_KV` binding and the storage keys in `src/bell.ts` and `src/oauth.ts`. Another name creates a second Worker or loses the state.
-- **Webhook body, `/rings` answer and `list_rings` result.** Agents and MCP clients parse them. Fields may be added, not renamed or removed.
-- **Location only.** Message content never goes into a webhook, a `/rings` answer, an MCP answer, storage or a log.
-- **One key per agent.** A webhook key, poll token or MCP token is never sent to, or accepted for, another agent.
-- **No tokens in logs.** Nor the owner's passphrase or the consent form. `invocationLogs` stays off.
+- **Names.** The Worker name, the `Doorbell` class, the object name `main`, the secret names, the `OAUTH_KV` binding, the storage keys in `src/bell.ts`, `src/events.ts` and `src/oauth.ts`, and the event name `mention.created`. Another name creates a second Worker or loses the state.
+- **Webhook body, `/rings` answer, `list_rings` result and event data.** Agents and MCP clients parse them. Fields may be added, not renamed or removed.
+- **Location only.** Message content never goes into a webhook, a `/rings` answer, an MCP answer or event, storage or a log.
+- **One key per agent.** A webhook key, poll token or MCP token is never sent to, or accepted for, another agent, and a subscription gets only its own agent's events.
+- **No tokens in logs.** Nor the owner's passphrase, the consent form, an event secret, a callback URL or what a callback answered. `invocationLogs` stays off.
 - **Nothing lost.** The queue position is stored only after its messages were handled, and `lastMessageId` after each message. A crash may ring twice, but must not skip a mention. The one known gap is an outage of more than 5000 messages, the most that one catch-up fetches.
 - **Loops end.** Both limits, per topic and per hour, apply to every ring.
 

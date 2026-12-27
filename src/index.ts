@@ -62,6 +62,14 @@ export class Doorbell extends DurableObject<Env> {
   passphrase(source: string, correct: boolean) {
     return this.guard(source, correct);
   }
+
+  subscribe(agent: number, params: unknown, loopback: boolean) {
+    return this.bell.subscribe(agent, params, loopback);
+  }
+
+  unsubscribe(agent: number, params: unknown) {
+    return this.bell.unsubscribe(agent, params);
+  }
 }
 
 async function sameSecret(a: string, b: string): Promise<boolean> {
@@ -90,6 +98,8 @@ export default {
       sameSecret,
       locations: (userId) => bell.locations(userId),
       passphrase: (source, correct) => bell.passphrase(source, correct),
+      subscribe: (agent, params, loopback) => bell.subscribe(agent, params, loopback),
+      unsubscribe: (agent, params) => bell.unsubscribe(agent, params),
     });
   },
 
