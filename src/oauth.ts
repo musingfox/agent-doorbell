@@ -90,10 +90,10 @@ ${agents.map((a) => `<label><input type="radio" name="agent" value="${a.userId}"
 `;
 }
 
-/** /mcp, the OAuth endpoints and the consent page. All of them answer 404 unless `config.mcp` is set. */
+/** /mcp, the OAuth endpoints and the consent page. All of them answer 404 unless the config has a passphrase. */
 export async function serveOAuth(request: Request, { config, kv, ctx, sameSecret, locations, passphrase }: OAuthDeps): Promise<Response> {
   const url = new URL(request.url);
-  if (!config.mcp || !OURS.test(url.pathname)) return text("not found", 404);
+  if (!config.mcp?.ownerPassphrase || !OURS.test(url.pathname)) return text("not found", 404);
   // The library takes http only on a loopback host, where `cf dev` runs.
   if (url.protocol !== "https:" && !LOOPBACK.test(url.hostname)) return text("Use https.", 400);
   // The public address is the deployer's choice, so the issuer and resource follow the address the request came to.

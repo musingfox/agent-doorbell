@@ -147,12 +147,15 @@ async function listRings(h: Harness, accessToken: string, args: Record<string, u
   return JSON.parse(body.result.content[0].text);
 }
 
-test("without mcp in the config, /mcp and the OAuth paths answer 404", async () => {
+test("without a passphrase in the config, /mcp and the OAuth paths answer 404", async () => {
   const { mcp, ...plain } = config;
-  const h = harness(plain);
   const paths = ["/mcp", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/authorize", "/oauth/token", "/oauth/register"];
-  for (const path of paths) {
-    for (const method of ["GET", "POST"]) expect([path, (await h.fetch(SITE + path, { method })).status]).toEqual([path, 404]);
+  // The config is parsed JSON, so a misspelled field gets past its type.
+  for (const settings of [plain, { ...plain, mcp: {} } as Config, { ...plain, mcp: { ownerPassphrase: "" } }]) {
+    const h = harness(settings);
+    for (const path of paths) {
+      for (const method of ["GET", "POST"]) expect([path, (await h.fetch(SITE + path, { method })).status]).toEqual([path, 404]);
+    }
   }
 });
 
