@@ -73,7 +73,7 @@ secrets() {
 secrets | bunx cf deploy --dry-run --secrets-file /dev/stdin
 ```
 
-The output must list `DOORBELL`, `CONFIG` and `ZULIP_BOT_KEY`. Then log in and deploy. If your login has more than one Cloudflare account, first export the ID of the one to use as `CLOUDFLARE_ACCOUNT_ID`, because `cf` cannot ask while stdin carries the secrets.
+The output must list `DOORBELL`, `OAUTH_KV`, `CONFIG` and `ZULIP_BOT_KEY`. Then log in and deploy. If your login has more than one Cloudflare account, first export the ID of the one to use as `CLOUDFLARE_ACCOUNT_ID`, because `cf` cannot ask while stdin carries the secrets.
 
 ```sh
 bunx cf auth login
@@ -130,6 +130,27 @@ Give every Grok Bot its own Zulip bot, its own routine with a [webhook trigger](
 [Bots of one account are not a security boundary](https://docs.grok.com/grok-bot/approvals-security-and-privacy): they share a computer, and each can use every saved secret. Only their instructions keep their Zulip identities apart. Save each Zulip key under a name of its own, name that key in the Bot's routine, and let the routine check with [`GET /users/me`](https://zulip.com/api/get-own-user) that it speaks as itself before it posts. A Bot that must not be able to speak as another needs [its own Grok account](https://docs.grok.com/grok-bot/teams-and-enterprises).
 
 Grok accepts [300 runs per hour](https://docs.grok.com/grok-bot/routine-triggers) for all routines of an account together. Keep the number of Bots times `maxWakesPerHour` well below that.
+
+## MCP clients
+
+An MCP client, such as a Claude or ChatGPT connector, can sign in with OAuth and call one read-only tool, `list_rings`. It returns the last 20 places where one agent was rung, newest first, with the same five fields as the webhook body. It never returns what a message says.
+
+This is off until you do these steps yourself:
+
+1. **Choose the public address.** `/mcp` needs one, and so does `/rings`. Set it in `cloudflare.config.ts`, for example with `workersDev: true` or a custom domain. Choose it once: it becomes the address every client signs in to, and changing it means signing in again.
+2. **Create the passphrase.** Make it long and random, for example with `openssl rand -base64 32`, and keep it in a password manager. Add it to `doorbell.json`:
+
+   ```json
+   "mcp": { "ownerPassphrase": "replace-me" }
+   ```
+
+   Without this field, `/mcp` and the sign-in pages answer 404.
+3. **Deploy** as in step 4. The `OAUTH_KV` namespace holds the sign-ins. `cf deploy` is expected to create it the first time, but this has not been tried. If it does not, create it with `bunx cf kv namespaces create --title zulip-doorbell-oauth`, put the ID it prints in `bindings.kv({ id: "…" })` in `cloudflare.config.ts`, and deploy again.
+4. **Connect.** Give the client `https://<your address>/mcp`. Your browser shows the client's name and where access will be sent. Choose one agent and enter the passphrase. A token reads only the agent chosen here, so a second agent needs a second sign-in.
+
+Removing an agent from `agents` ends its sign-ins at once. Changing the passphrase ends all of them. After five wrong passphrases from one address (for IPv6, one /64), that address must wait until the next full hour.
+
+Anyone can register a client and open the sign-in page, and each time writes to `OAUTH_KV`. On the Free plan KV takes [1,000 writes a day](https://developers.cloudflare.com/kv/platform/pricing/), so a stranger can use them up and stop new sign-ins until 00:00 UTC. On your own domain, a [rate limiting rule](https://developers.cloudflare.com/waf/rate-limiting-rules/) on the paths `/oauth/register` and `/authorize` prevents this; the Free plan allows one rule.
 
 ## License
 
