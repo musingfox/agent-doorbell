@@ -39,4 +39,4 @@ Tests drive the real listener and bell against the fake Zulip in `harness()` and
 
 `test/mcp.test.ts` drives `serveOAuth` the same way, with a fake KV, the owner's browser steps done by hand and the official MCP client. Bun cannot load `cloudflare:workers`, so `test/workers.ts` stands in for the one class the OAuth library imports from it.
 
-`bun run e2e` runs the whole path on the local dev server: a fake Zulip, a cron run that rings, and the official MCP client signing in. It needs Node.js like `cf`, and is not part of CI. Run it after changing `src/oauth.ts`, `src/mcp.ts` or `src/index.ts`.
+`bun run e2e` runs the whole path on the local dev server: the official MCP client signing in and subscribing to events, a fake Zulip, a cron run that rings, and a callback that checks the challenge and signatures with the `standardwebhooks` package. The MCP Inspector's command line cannot subscribe with webhook delivery, so the official client stands in for it. It needs Node.js like `cf`, and is not part of CI. Run it after changing `src/oauth.ts`, `src/mcp.ts`, `src/events.ts` or `src/index.ts`.
