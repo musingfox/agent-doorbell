@@ -121,7 +121,16 @@ An agent without a webhook gets `"wake": { "kind": "poll", "token": "…" }`, wi
 
 It calls `GET /rings/<its token>`, which answers `{"rings": 7}`. The agent was called whenever the number has changed.
 
-The Worker is deployed without a public address, so this route is unreachable until `cloudflare.config.ts` gives it one, for example with `workersDev: true`.
+The Worker is deployed without a public address, so this route is unreachable until you give it one. To expose only `/rings/` on a domain in your Cloudflare account:
+
+1. Give the hostname a [proxied DNS record](https://developers.cloudflare.com/workers/configuration/routing/routes/). Without a server behind it, use an `AAAA` record that points to `100::`.
+2. Set the [route](https://developers.cloudflare.com/workers/configuration/routing/routes/) in the shell that deploys, then deploy as in step 4. `DOORBELL_ZONE` is optional and names the zone when the pattern is ambiguous.
+
+   ```sh
+   export DOORBELL_ROUTE='doorbell.example.com/rings/*' DOORBELL_ZONE='example.com'
+   ```
+
+Set both for every later deploy too. To close the address again, delete the route in the Cloudflare dashboard: a deploy without `DOORBELL_ROUTE` adds no route, but do not count on it to remove one.
 
 ## Several Grok Bots
 
@@ -137,7 +146,7 @@ An MCP client, such as a Claude or ChatGPT connector, can sign in with OAuth and
 
 This is off until you do these steps yourself:
 
-1. **Choose the public address.** `/mcp` needs one, and so does `/rings`. Set it in `cloudflare.config.ts`, for example with `workersDev: true` or a custom domain. Choose it once: it becomes the address every client signs in to, and changing it means signing in again.
+1. **Choose the public address.** `/mcp` needs one, and so does `/rings`. Set it in `cloudflare.config.ts`, for example with `workersDev: true` or a custom domain. `DOORBELL_ROUTE` from [Polling agents](#polling-agents) is not enough while its pattern covers only `/rings/`. Choose it once: it becomes the address every client signs in to, and changing it means signing in again.
 2. **Create the passphrase.** Make it long and random, for example with `openssl rand -base64 32`, and keep it in a password manager. Add it to `doorbell.json`:
 
    ```json
