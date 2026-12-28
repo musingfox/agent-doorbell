@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createBell, type Queue, type Store } from "./bell";
 import { listen } from "./listener";
+import { createPassphraseGuard, serveOAuth } from "./oauth";
 import type { Config, Message } from "./rules";
 import { createZulip } from "./zulip";
 
@@ -8,6 +9,7 @@ interface Env {
   DOORBELL: DurableObjectNamespace<Doorbell>;
   CONFIG: string;
   ZULIP_BOT_KEY: string;
+  OAUTH_KV: KVNamespace;
 }
 
 // Just under the cron interval in cloudflare.config.ts.
@@ -35,6 +37,7 @@ export class Doorbell extends DurableObject<Env> {
     sleep,
     now: Date.now,
   });
+  private guard = createPassphraseGuard(this.ctx.storage.kv as Store, Date.now);
   private turn: Promise<void> = Promise.resolve();
 
   cursor() {
@@ -51,6 +54,14 @@ export class Doorbell extends DurableObject<Env> {
   rings(userId: number) {
     return this.bell.rings(userId);
   }
+
+  locations(userId: number) {
+    return this.bell.locations(userId);
+  }
+
+  passphrase(source: string, correct: boolean) {
+    return this.guard(source, correct);
+  }
 }
 
 async function sameSecret(a: string, b: string): Promise<boolean> {
@@ -61,16 +72,25 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 export default {
   // The token sits in the URL because a Muse hook script may not hold credentials.
   // The answer is a bare counter: it shows when an agent was called and nothing else.
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const { config } = connections(env);
+    const bell = env.DOORBELL.getByName("main");
     const token = new URL(request.url).pathname.match(/^\/rings\/([^/]+)$/)?.[1];
     if (request.method === "GET" && token) {
-      for (const { userId, wake } of connections(env).config.agents) {
+      for (const { userId, wake } of config.agents) {
         if (wake.kind === "poll" && (await sameSecret(token, wake.token))) {
-          return Response.json({ rings: await env.DOORBELL.getByName("main").rings(userId) });
+          return Response.json({ rings: await bell.rings(userId) });
         }
       }
     }
-    return new Response("not found", { status: 404 });
+    return serveOAuth(request, {
+      config,
+      kv: env.OAUTH_KV,
+      ctx,
+      sameSecret,
+      locations: (userId) => bell.locations(userId),
+      passphrase: (source, correct) => bell.passphrase(source, correct),
+    });
   },
 
   async scheduled(controller, env) {

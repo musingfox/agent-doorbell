@@ -17,7 +17,7 @@ const config: Config = {
 };
 const at = (id: number, silent = false) => `<span class="user-mention${silent ? " silent" : ""}" data-user-id="${id}">@x</span>`;
 
-function harness() {
+function harness(settings: Config = config) {
   const state = new Map<string, any>();
   const store = { get: <T>(k: string) => state.get(k) as T | undefined, put: (k: string, v: unknown) => void state.set(k, v) };
   const history: Message[] = [];
@@ -54,12 +54,12 @@ function harness() {
     const newer = u.searchParams.get("num_after") !== "0";
     return ok({ messages: history.filter((m) => (!topic || m.subject === topic) && (newer ? m.id > Number(anchor) : m.id <= Number(anchor))) });
   };
-  const zulip = createZulip({ site: config.site, email: config.botEmail, key: "zk", fetch });
+  const zulip = createZulip({ site: settings.site, email: settings.botEmail, key: "zk", fetch });
   const sleep = async (ms: number) => { sleeps.push(ms); clock += ms; };
   const now = () => clock;
-  const bell = createBell({ config, zulip, store, fetch, sleep, now });
+  const bell = createBell({ config: settings, zulip, store, fetch, sleep, now });
   return {
-    hooks, reactions, sleeps, rings: bell.rings,
+    hooks, reactions, sleeps, rings: bell.rings, locations: bell.locations,
     /** A listener that ends on the first quiet poll, with room for a few retries before it. */
     run: () => listen({ zulip, sleep, now, bell: { cursor: async () => bell.cursor(), heard: bell.heard } }, clock + POLL_MS),
     advance: (ms: number) => (clock += ms),
@@ -76,8 +76,8 @@ function harness() {
     },
   };
 }
-async function connected() {
-  const h = harness();
+async function connected(settings: Config = config) {
+  const h = harness(settings);
   h.post(HUMAN, at(GROK) + " before the doorbell existed");
   h.dropQueue();
   await h.run();
@@ -199,4 +199,23 @@ test("a Zulip outage is waited out within the same run", async () => {
   h.failZulip(1);
   await h.run();
   expect(h.hooks.length).toBe(1);
+});
+
+test("with mcp configured, each delivered ring keeps its location for that agent, newest first, at most 20", async () => {
+  const h = await connected({ ...config, maxWakesPerHour: 30, mcp: { ownerPassphrase: "made-up passphrase" } });
+  for (let i = 0; i < 21; i++) h.post(HUMAN, at(GROK) + "secret plan", { subject: `t${i}` });
+  h.post(HUMAN, at(MUSE), { display_recipient: "marketing" });
+  await h.run();
+  h.failHook(3);
+  h.post(HUMAN, at(GROK), { subject: "undelivered" });
+  await h.run();
+  expect(h.locations(GROK)).toEqual(h.hooks.map((x) => x.body).reverse().slice(0, 20));
+  expect(h.locations(MUSE)).toEqual([{ channel: "marketing", topic: "t", message_id: 122, sender_id: HUMAN, sender_is_human: true }]);
+});
+
+test("without mcp configured, no location is kept", async () => {
+  const h = await connected();
+  h.post(HUMAN, at(GROK) + at(MUSE));
+  await h.run();
+  expect([h.locations(GROK), h.locations(MUSE)]).toEqual([[], []]);
 });

@@ -17,6 +17,15 @@ export interface Cursor {
   lastMessageId: number | undefined;
 }
 
+/** Where an agent was called: the webhook body, and what /mcp lists. */
+export interface Location {
+  channel: Message["display_recipient"];
+  topic: string;
+  message_id: number;
+  sender_id: number;
+  sender_is_human: boolean;
+}
+
 export interface BellDeps {
   config: Config;
   zulip: Zulip;
@@ -28,6 +37,7 @@ export interface BellDeps {
 
 const HOUR_MS = 3_600_000;
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 10_000];
+const KEPT_LOCATIONS = 20;
 
 export function createBell({ config, zulip, store, fetch, sleep, now }: BellDeps) {
   const react = (message: Message, emoji_name: string) =>
@@ -44,17 +54,24 @@ export function createBell({ config, zulip, store, fetch, sleep, now }: BellDeps
     return true;
   }
 
+  const locate = (message: Message): Location => ({
+    channel: message.display_recipient,
+    topic: message.subject,
+    message_id: message.id,
+    sender_id: message.sender_id,
+    sender_is_human: config.humans.includes(message.sender_id),
+  });
+
+  function remember(agent: Agent, message: Message) {
+    const key = `locations:${agent.userId}`;
+    store.put(key, [locate(message), ...(store.get<Location[]>(key) ?? [])].slice(0, KEPT_LOCATIONS));
+  }
+
   async function callWebhook({ url, key }: { url: string; key: string }, message: Message) {
     const res = await fetch(url, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        channel: message.display_recipient,
-        topic: message.subject,
-        message_id: message.id,
-        sender_id: message.sender_id,
-        sender_is_human: config.humans.includes(message.sender_id),
-      }),
+      body: JSON.stringify(locate(message)),
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) throw new Error(`webhook answered ${res.status}`);
@@ -94,6 +111,7 @@ export function createBell({ config, zulip, store, fetch, sleep, now }: BellDeps
     });
     const allowed = agentTurnsSinceHuman(messages, config) >= config.maxAgentTurns ? [] : agents.filter(takeWake);
     const rang = await Promise.all(allowed.map((agent) => wake(agent, message)));
+    if (config.mcp) allowed.forEach((agent, i) => rang[i] && remember(agent, message));
     if (allowed.length < agents.length) await react(message, "octagonal_sign");
     if (rang.includes(true)) await react(message, "bell");
     if (rang.includes(false)) await react(message, "warning");
@@ -122,5 +140,8 @@ export function createBell({ config, zulip, store, fetch, sleep, now }: BellDeps
 
     /** Only grows; a polling agent looks for a change. */
     rings: (userId: number) => store.get<number>(`rings:${userId}`) ?? 0,
+
+    /** Newest first. */
+    locations: (userId: number) => store.get<Location[]>(`locations:${userId}`) ?? [],
   };
 }
