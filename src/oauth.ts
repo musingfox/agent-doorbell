@@ -1,12 +1,4 @@
-import {
-  AuthorizationError,
-  OAuthAuthorizationServer,
-  OAuthError,
-  OAuthResourceServer,
-  authorizationErrorRedirect,
-  type AuthRequest,
-  type ConsentDescription,
-} from "@cloudflare/workers-oauth-provider";
+import type { AuthRequest, ConsentDescription } from "@cloudflare/workers-oauth-provider";
 import type { Location, Store } from "./bell";
 import { fingerprint, LOOPBACK, type Answer } from "./events";
 import { answerMcp } from "./mcp";
@@ -94,6 +86,8 @@ export async function serveOAuth(request: Request, { config, kv, ctx, sameSecret
   if (!config.mcp?.ownerPassphrase || !OURS.test(url.pathname)) return text("not found", 404);
   // The library takes http only on a loopback host, where `cf dev` runs.
   if (url.protocol !== "https:" && !LOOPBACK.test(url.hostname)) return text("Use https.", 400);
+  // Its top-level code costs CPU at every start of the Worker, and most runs answer the cron or /rings.
+  const { AuthorizationError, OAuthAuthorizationServer, OAuthError, OAuthResourceServer, authorizationErrorRedirect } = await import("@cloudflare/workers-oauth-provider");
   // The public address is the deployer's choice, so the issuer and resource follow the address the request came to.
   const issuer = url.origin;
   const resource = `${issuer}/mcp`;
