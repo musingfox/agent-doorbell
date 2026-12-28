@@ -8,6 +8,7 @@ import {
   type ConsentDescription,
 } from "@cloudflare/workers-oauth-provider";
 import type { Location, Store } from "./bell";
+import { fingerprint, LOOPBACK, type Answer } from "./events";
 import { answerMcp } from "./mcp";
 import type { Agent, Config } from "./rules";
 
@@ -19,6 +20,9 @@ export interface OAuthDeps {
   locations: (userId: number) => Promise<Location[]>;
   /** Whether a passphrase attempt from `source` may succeed; counts it when it is wrong. */
   passphrase: (source: string, correct: boolean) => Promise<boolean>;
+  /** `loopback` says whether this server runs on a loopback address. */
+  subscribe: (agent: number, params: unknown, loopback: boolean) => Promise<Answer>;
+  unsubscribe: (agent: number, params: unknown) => Promise<Answer>;
 }
 
 /** What every token carries. `owner` ties it to the passphrase it was granted under. */
@@ -31,7 +35,6 @@ const HOUR_MS = 3_600_000;
 const PASSPHRASE_FAILURES_PER_HOUR = 5;
 const PASSPHRASE_SOURCES_KEPT = 1000;
 const OURS = /^\/(mcp(\/|$)|authorize$|oauth\/(token|register)$|\.well-known\/oauth-)/;
-const LOOPBACK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
 
 /** An IPv6 address counts by its /64, which one subscriber usually holds whole. */
 function network(address: string): string {
@@ -62,11 +65,6 @@ export function createPassphraseGuard(store: Store, now: () => number) {
   };
 }
 
-async function fingerprint(passphrase: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(passphrase));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 const escape = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 const text = (body: string, status: number) => new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
@@ -91,7 +89,7 @@ ${agents.map((a) => `<label><input type="radio" name="agent" value="${a.userId}"
 }
 
 /** /mcp, the OAuth endpoints and the consent page. All of them answer 404 unless the config has a passphrase. */
-export async function serveOAuth(request: Request, { config, kv, ctx, sameSecret, locations, passphrase }: OAuthDeps): Promise<Response> {
+export async function serveOAuth(request: Request, { config, kv, ctx, sameSecret, locations, passphrase, subscribe, unsubscribe }: OAuthDeps): Promise<Response> {
   const url = new URL(request.url);
   if (!config.mcp?.ownerPassphrase || !OURS.test(url.pathname)) return text("not found", 404);
   // The library takes http only on a loopback host, where `cf dev` runs.
@@ -117,7 +115,17 @@ export async function serveOAuth(request: Request, { config, kv, ctx, sameSecret
       const valid = await server.validateToken<Grant>(audience, token, env);
       return valid && current(valid.props) ? valid : null;
     },
-    handler: { fetch: (request, _, ctx) => answerMcp(request, () => locations(ctx.props.agent)) },
+    handler: {
+      fetch: (request, _, ctx) => {
+        const { agent } = ctx.props;
+        return answerMcp(request, {
+          locations: () => locations(agent),
+          events: config.agents.some((a) => a.userId === agent && a.wake.kind === "mcp"),
+          subscribe: (params) => subscribe(agent, params, LOOPBACK.test(url.hostname)),
+          unsubscribe: (params) => unsubscribe(agent, params),
+        });
+      },
+    },
   });
 
   if (url.pathname === "/mcp") {
