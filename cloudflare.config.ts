@@ -1,12 +1,15 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 
+// From the environment, so that a deployer's domain never enters this public repository.
+const { DOORBELL_ROUTE, DOORBELL_ZONE } = process.env;
+
 export default defineConfig({
 	worker: {
 		name: "zulip-doorbell",
 		compatibilityDate: "2026-12-17",
 		entrypoint: "src/index.ts",
-		// No public address: the listener only calls out. /rings and /mcp are
-		// unreachable until a polling agent or an MCP client needs them.
+		// No public address by default: the listener only calls out. /rings and /mcp
+		// are unreachable until DOORBELL_ROUTE, or an edit here, exposes them.
 		workersDev: false,
 		previewUrls: false,
 		// Invocation logs record URLs, and /rings has its token in the URL.
@@ -21,6 +24,9 @@ export default defineConfig({
 			OAUTH_KV: bindings.kv(),
 		},
 		// Each run listens until the next one starts; see LISTEN_MS in src/index.ts.
-		triggers: [triggers.scheduled({ schedule: "*/5 * * * *" })],
+		triggers: [
+			triggers.scheduled({ schedule: "*/5 * * * *" }),
+			...(DOORBELL_ROUTE ? [triggers.fetch({ pattern: DOORBELL_ROUTE, zone: DOORBELL_ZONE || undefined })] : []),
+		],
 	},
 });
