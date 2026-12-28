@@ -1,6 +1,6 @@
 import type { Store } from "./bell";
 import type { Config } from "./rules";
-import type { Fetch } from "./zulip";
+import { request, type Fetch } from "./zulip";
 
 /** The one event an MCP client can subscribe to. `data` is the webhook body: where, never what. */
 export const EVENT = {
@@ -138,8 +138,11 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
 
   const live = async () => stored(await owner);
 
-  /** Signs afresh on every attempt; the old secret signs too while a rotation lasts. Throws only a category, never the URL. */
-  async function post(s: Pick<Subscription, "id" | "url" | "secret" | "previous">, webhookId: string, body: string): Promise<Response> {
+  /**
+   * Signs afresh on every attempt; the old secret signs too while a rotation lasts. `read` runs within the same timeout.
+   * A failed request throws only a category, never the URL.
+   */
+  async function post<T>(s: Pick<Subscription, "id" | "url" | "secret" | "previous">, webhookId: string, body: string, read: (res: Response) => T | Promise<T>): Promise<T> {
     const timestamp = Math.floor(now() / 1000);
     const secrets = s.previous && s.previous.until > now() ? [s.secret, s.previous.secret] : [s.secret];
     const headers = {
@@ -149,31 +152,34 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
       "webhook-signature": await sign(secrets, webhookId, timestamp, body),
       "x-mcp-subscription-id": s.id,
     };
-    try {
-      return await fetch(s.url, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
-    } catch (error) {
-      throw new Error(timedOut(error) ? "timeout" : "connection_refused");
-    }
+    const send: Fetch = async (url, init) => {
+      try {
+        return await fetch(url, init);
+      } catch (error) {
+        throw new Error(timedOut(error) ? "timeout" : "connection_refused");
+      }
+    };
+    return request(send, s.url, { method: "POST", headers, body, redirect: "manual" }, TIMEOUT_MS, read);
   }
 
   /** Why the callback did not prove that it asked for these events, or undefined if it did. */
   async function challenge(s: Pick<Subscription, "id" | "url" | "secret">): Promise<string | undefined> {
     const challenge = crypto.randomUUID();
-    let res: Response;
     try {
-      res = await post(s, `msg_verification_${crypto.randomUUID()}`, JSON.stringify({ type: "verification", challenge }));
+      return await post(s, `msg_verification_${crypto.randomUUID()}`, JSON.stringify({ type: "verification", challenge }), async (res) => {
+        if (res.status >= 500) return "http_5xx";
+        if (res.status >= 400) return "http_4xx";
+        let echoed: unknown;
+        try {
+          if (res.ok) echoed = ((await res.json()) as any)?.challenge;
+        } catch (error) {
+          if (timedOut(error)) return "timeout";
+        }
+        return typeof echoed === "string" && (await sameText(echoed, challenge)) ? undefined : "challenge_failed";
+      });
     } catch (error) {
       return (error as Error).message;
     }
-    if (res.status >= 500) return "http_5xx";
-    if (res.status >= 400) return "http_4xx";
-    let echoed: unknown;
-    try {
-      if (res.ok) echoed = ((await res.json()) as any)?.challenge;
-    } catch (error) {
-      if (timedOut(error)) return "timeout";
-    }
-    return typeof echoed === "string" && (await sameText(echoed, challenge)) ? undefined : "challenge_failed";
   }
 
   const subscriptionId = async (agent: number, url: string) => `sub_${(await fingerprint(JSON.stringify([agent, url, EVENT.name, {}]))).slice(0, 32)}`;
@@ -183,7 +189,7 @@ export function createEvents({ config, store, fetch, now }: EventsDeps) {
 
     /** Sends one event to `s`. A failure throws, as `Refused` when another attempt would not help. */
     async deliver(s: Subscription, eventId: string, body: string) {
-      const res = await post(s, eventId, body);
+      const res = await post(s, eventId, body, (res) => res);
       if (res.ok) return;
       const error = `${s.id} answered ${res.status}`;
       throw res.status === 410 || res.status === 413 ? new Refused(error) : new Error(error);

@@ -10,6 +10,8 @@ Messages between two runs stay in Zulip's queue and are answered by the next one
 
 You need [Bun](https://bun.sh), Node.js 22.19 or later (`cf` does not run on Bun alone), a Cloudflare account, a Zulip organization (Zulip 9.0 or later) where you may add bots, and at least one agent that has its own Zulip bot and can be started by a webhook. An agent without a webhook can [poll](#polling-agents), or be woken through [MCP events](#waking-an-agent-through-mcp-events). Cloudflare's Free plan allows [50 subrequests per run](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits), which a busy organization can exceed.
 
+The Free plan also includes [13,000 GB-s of Durable Object duration per day](https://developers.cloudflare.com/durable-objects/platform/pricing/), which the whole account shares, and the doorbell has no daily cap of its own. Choose the number of agents and `maxWakesPerHour` so that the wakes stay below it. One wake once took 4.1 GB-s, measured on a Paid deployment of an older version with few messages. At that rate a day costs about agents × `maxWakesPerHour` × 24 × 4.1 GB-s, so about 1,970 GB-s for the example configuration in step 3, with 1 agent and 20 wakes per hour. This is an estimate for wakes that succeed at the first attempt, not a ceiling: one wake may take three attempts of up to 30 seconds with 5 and 10 seconds between them, about 105 seconds, which at the same rate is about 14 GB-s. Leave room for that.
+
 ### 1. Create the listening bot
 
 1. In Zulip, [add a bot](https://zulip.com/help/add-a-bot-or-integration) of type **Generic**. It must not be the bot of any agent, because its key would then let the doorbell speak as that agent.
