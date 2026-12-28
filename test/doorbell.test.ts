@@ -39,6 +39,59 @@ function signedWith(secret: string, headers: Headers, body: string): boolean {
   return headers.get("webhook-signature")!.split(" ").includes(`v1,${expected}`);
 }
 
+/**
+ * Stands in for the timers until `restore`, so that a test sees which are pending and fires them without waiting.
+ * AbortSignal.timeout is replaced too, with what it does: a timer that nothing can clear.
+ */
+function fakeTimers() {
+  const real = { setTimeout, clearTimeout, timeout: AbortSignal.timeout };
+  const pending = new Map<number, { ms: number; fire: () => void }>(), fired: number[] = [];
+  let started = 0;
+  globalThis.setTimeout = ((fire: () => void, ms: number) => (pending.set(++started, { ms, fire }), started)) as any;
+  globalThis.clearTimeout = ((id: number) => void pending.delete(id)) as any;
+  AbortSignal.timeout = (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
+    return controller.signal;
+  };
+  return {
+    started: () => started,
+    pending: () => [...pending.values()].map((t) => t.ms),
+    /** The durations of the timers that fired. */
+    fired,
+    /** Runs `action`, firing each timer that is still pending once everything else has waited. */
+    async firing<T>(action: () => Promise<T>): Promise<T> {
+      let done = false;
+      const result = action().finally(() => (done = true));
+      while (!done) {
+        await new Promise((resolve) => setImmediate(resolve));
+        for (const [id, timer] of pending) {
+          pending.delete(id);
+          fired.push(timer.ms);
+          timer.fire();
+        }
+      }
+      return result;
+    },
+    restore() {
+      Object.assign(globalThis, { setTimeout: real.setTimeout, clearTimeout: real.clearTimeout });
+      AbortSignal.timeout = real.timeout;
+    },
+  };
+}
+
+/** What fetch does with a server that stops answering, before its headers or during its body: only the request's signal ends the wait. */
+function stall(signal: AbortSignal, until: "headers" | "body", onCancel: () => void): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    if (until === "headers") return signal.addEventListener("abort", () => reject(signal.reason));
+    const body = new ReadableStream({
+      start: (body) => signal.addEventListener("abort", () => body.error(signal.reason)),
+      cancel: onCancel,
+    });
+    resolve(new Response(body));
+  });
+}
+
 function harness(start: Config = config) {
   let settings = start;
   const state = new Map<string, any>();
@@ -49,9 +102,18 @@ function harness(start: Config = config) {
   const callbacks: { url: string; headers: Headers; body: string; listed: number[] }[] = [];
   let callbackAnswers: (number | "timeout")[] = [], redirectsFollowed = 0, duringSleep: (() => unknown) | undefined;
   let clock = 0, queue = 1, eventId = 0, pruned = -1, events: any[] = [], hookFailures = 0, badTopic = "", zulipDown = 0;
+  const hangs = new Map<string, { until: "headers" | "body"; times: number }>();
+  let cancelled = 0, failCancel = false;
   const fail = (status: number, code: string) => Response.json({ result: "error", code }, { status });
   const fetch = async (url: string, init: RequestInit): Promise<Response> => {
     const u = new URL(url), ok = (body: object) => Response.json({ result: "success", ...body });
+    const hang = hangs.get(u.hostname);
+    if (hang && hang.times-- > 0) {
+      return stall(init.signal!, hang.until, () => {
+        cancelled++;
+        if (failCancel) throw new Error("made-up cancel failure");
+      });
+    }
     if (url === GROK_HOOK || url === OTHER_HOOK) {
       if (hookFailures-- > 0) return new Response("busy", { status: 409 });
       hooks.push({ url, auth: (init.headers as any).authorization, body: JSON.parse(init.body as string) });
@@ -123,6 +185,11 @@ function harness(start: Config = config) {
     advance: (ms: number) => (clock += ms),
     failHook: (times: number) => (hookFailures = times),
     failZulip: (times: number) => (zulipDown = times),
+    /** The next `times` requests to `host` stop answering, before their headers or during their body. */
+    hang: (host: string, until: "headers" | "body", times = 1) => hangs.set(host, { until, times }),
+    /** How many stalled bodies were cancelled; with `fail`, each cancel throws. */
+    cancelled: () => cancelled,
+    failCancel: () => (failCancel = true),
     refuseTopic: (topic: string) => (badTopic = topic),
     dropQueue: () => { queue++; events = []; pruned = -1; },
     ackElsewhere: () => { pruned = ++eventId; events = []; },
@@ -508,4 +575,140 @@ test("maxAgentTurns stops an mcp agent too, and keeps no location", async () => 
   h.post(GROK, at(DOT));
   await h.run();
   expect([h.callbacks, h.reactions, h.locations(DOT)]).toEqual([[], ["octagonal_sign"], []]);
+});
+
+test("no timer is left after a webhook rings or fails", async () => {
+  const h = await connected();
+  const timers = fakeTimers();
+  try {
+    h.failHook(1);
+    h.post(HUMAN, at(GROK));
+    await h.run();
+    expect([h.hooks.length, h.reactions]).toEqual([1, ["bell"]]);
+    expect(timers.started()).toBeGreaterThan(0);
+    expect(timers.pending()).toEqual([]);
+  } finally {
+    timers.restore();
+  }
+});
+
+test("no timer is left after an event callback takes, refuses or fails an event, or answers a challenge", async () => {
+  const h = await connected(withEvents);
+  const timers = fakeTimers();
+  try {
+    await h.subscribe(DOT, DOT_CALLBACK);
+    h.answerCallbacks(500, "timeout", 200);
+    h.post(HUMAN, at(DOT));
+    await h.run();
+    expect([h.callbacks.length, h.reactions]).toEqual([3, ["bell"]]);
+    expect(timers.started()).toBeGreaterThan(0);
+    expect(timers.pending()).toEqual([]);
+  } finally {
+    timers.restore();
+  }
+});
+
+test("no timer is left after Zulip answers or fails", async () => {
+  const h = await connected();
+  const timers = fakeTimers();
+  try {
+    h.post(HUMAN, at(MUSE));
+    h.failZulip(1);
+    await h.run();
+    expect(h.rings(MUSE)).toBe(1);
+    expect(timers.started()).toBeGreaterThan(0);
+    expect(timers.pending()).toEqual([]);
+  } finally {
+    timers.restore();
+  }
+});
+
+test("a webhook that never answers times out after 30 s and is retried; one whose body stalls has rung", async () => {
+  const h = await connected();
+  const timers = fakeTimers();
+  try {
+    h.hang("grok.test", "headers");
+    const m = h.post(HUMAN, at(GROK));
+    await timers.firing(h.run);
+    expect([h.hooks.length, h.reactions]).toEqual([1, ["bell"]]);
+    expect(timers.fired).toContain(30_000);
+    expect(logs).toContain(`ringing Grok for ${m.id}: TimeoutError: The operation was aborted due to timeout`);
+
+    h.hang("grok.test", "body");
+    const n = h.post(HUMAN, at(GROK));
+    await timers.firing(h.run);
+    expect(h.reactions).toEqual(["bell", "bell"]);
+    expect(logs.at(-1)).toBe(`rang Grok for ${n.id}`);
+  } finally {
+    timers.restore();
+  }
+});
+
+test("the unread answer of a webhook or an event callback is cancelled, and a failing cancel still rings", async () => {
+  const h = await connected(withEvents);
+  await h.subscribe(DOT, DOT_CALLBACK);
+  h.hang("grok.test", "body");
+  h.hang("callback.test", "body");
+  h.post(HUMAN, at(GROK) + at(DOT));
+  await h.run();
+  expect([h.reactions, h.cancelled()]).toEqual([["bell"], 2]);
+
+  h.failCancel();
+  h.hang("grok.test", "body");
+  h.post(HUMAN, at(GROK));
+  await h.run();
+  expect([h.reactions, h.cancelled()]).toEqual([["bell", "bell"], 3]);
+});
+
+test("a callback that never answers, or stalls in its body, fails the challenge with timeout after 10 s", async () => {
+  for (const until of ["headers", "body"] as const) {
+    const h = harness(withEvents);
+    const timers = fakeTimers();
+    try {
+      h.hang("callback.test", until);
+      const answer = (await timers.firing(() => h.subscribe(DOT, DOT_CALLBACK))) as any;
+      expect([until, answer.error?.data]).toEqual([until, { reason: "timeout" }]);
+      expect(timers.fired).toContain(10_000);
+    } finally {
+      timers.restore();
+    }
+  }
+});
+
+test("an event callback that never answers times out after 10 s and is retried; one whose body stalls has taken the event", async () => {
+  const h = await connected(withEvents);
+  const { result } = (await h.subscribe(DOT, DOT_CALLBACK)) as any;
+  const timers = fakeTimers();
+  try {
+    h.hang("callback.test", "headers");
+    const m = h.post(HUMAN, at(DOT));
+    await timers.firing(h.run);
+    expect([h.callbacks.length, h.reactions]).toEqual([1, ["bell"]]);
+    expect(timers.fired).toContain(10_000);
+    expect(logs).toContain(`ringing Dot for ${m.id} through ${result.id}: Error: timeout`);
+
+    h.hang("callback.test", "body");
+    h.post(HUMAN, at(DOT));
+    await timers.firing(h.run);
+    expect([h.callbacks.length, h.reactions]).toEqual([1, ["bell", "bell"]]);
+  } finally {
+    timers.restore();
+  }
+});
+
+test("a Zulip poll that never answers, or stalls in its body, times out with its own wait and is tried again", async () => {
+  for (const [until, logged] of [["headers", "TimeoutError: The operation was aborted due to timeout"], ["body", "Error: Zulip GET /events failed: 200 "]] as const) {
+    const h = await connected();
+    const timers = fakeTimers();
+    try {
+      h.hang("zulip.test", until);
+      h.post(HUMAN, at(GROK));
+      await timers.firing(h.run);
+      expect([until, h.hooks.length]).toEqual([until, 1]);
+      expect(timers.fired).toContain(POLL_MS);
+      expect(logs).toContain(logged);
+    } finally {
+      timers.restore();
+    }
+  }
 });

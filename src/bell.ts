@@ -1,6 +1,6 @@
 import { createEvents, EVENT, Refused } from "./events";
 import { agentTurnsSinceHuman, calledAgents, type Agent, type Config, type Message } from "./rules";
-import { ZulipError, type Fetch, type Zulip } from "./zulip";
+import { request, ZulipError, type Fetch, type Zulip } from "./zulip";
 
 export interface Store {
   get<T>(key: string): T | undefined;
@@ -72,12 +72,12 @@ export function createBell({ config, zulip, store, fetch, sleep, now }: BellDeps
   }
 
   async function callWebhook({ url, key }: { url: string; key: string }, message: Message) {
-    const res = await fetch(url, {
+    const init = {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify(locate(message)),
-      signal: AbortSignal.timeout(30_000),
-    });
+    };
+    const res = await request(fetch, url, init, 30_000, (res) => res);
     if (!res.ok) throw new Error(`webhook answered ${res.status}`);
   }
 
