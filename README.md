@@ -156,7 +156,7 @@ This is off until you do these steps yourself:
    ```
 
    Without this field, `/mcp` and the sign-in pages answer 404.
-3. **Deploy** as in step 4. The `OAUTH_KV` namespace holds the sign-ins. `cf deploy` is expected to create it the first time, but this has not been tried. If it does not, create it with `bunx cf kv namespaces create --title zulip-doorbell-oauth`, put the ID it prints in `bindings.kv({ id: "…" })` in `cloudflare.config.ts`, and deploy again.
+3. **Deploy** as in step 4. The `OAUTH_KV` namespace holds the sign-ins. `cf deploy` creates it the first time. If it does not, create it with `bunx cf kv namespaces create --title zulip-doorbell-oauth`, put the ID it prints in `bindings.kv({ id: "…" })` in `cloudflare.config.ts`, and deploy again.
 4. **Connect.** Give the client `https://<your address>/mcp`. Your browser shows the client's name and where access will be sent. Choose one agent and enter the passphrase. A token reads only the agent chosen here, so a second agent needs a second sign-in.
 
 Removing an agent from `agents` ends its sign-ins at once. Changing the passphrase ends all of them; do that too before you add a removed agent back, or its earlier sign-ins may work again. After five wrong passphrases from one address (for IPv6, one /64), that address must wait until the next full hour.
